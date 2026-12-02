@@ -15,6 +15,13 @@ class Settings:
     auto_create_tables = os.getenv("AUTO_CREATE_TABLES", "true").lower() == "true"
     rate_limit_per_min = int(os.getenv("RATE_LIMIT_PER_MIN", "30"))
     frontend_dist = os.getenv("FRONTEND_DIST", "")
+    # GPU runner (app.gpu_runner)
+    runner_node = os.getenv("RUNNER_NODE", "") or __import__("socket").gethostname()
+    runner_cpu_slots = int(os.getenv("RUNNER_CPU_SLOTS", "0"))   # >0: register N CPU execution slots if no GPU found
+    runner_poll_seconds = float(os.getenv("RUNNER_POLL_SECONDS", "2"))
+    job_data_dir = os.getenv("JOB_DATA_DIR", "./jobdata")
+    job_lease_seconds = int(os.getenv("JOB_LEASE_SECONDS", "60"))
+    scheduler_lease_seconds = int(os.getenv("SCHEDULER_LEASE_SECONDS", "120"))
 
 
 settings = Settings()
@@ -38,4 +45,31 @@ DEFAULT_POLICY = {
     "confirmation_window_hours": 4,      # time to answer
     "grace_minutes": 60,                 # at-risk grace before any release
     "release_unconfirmed": False,        # institutional policy: only then are bookings released
+    # numeric policy weights: P_i = w_missed*U + w_consecutive*W + w_failures*A + w_aging*aged
+    "weight_missed_previous": 100,
+    "weight_consecutive_failures": 10,
+    "weight_total_failures": 5,
+    "weight_aging": 50,
+    # booking rules (direct seat booking, TeamSync direct bookings, request submission)
+    "direct_booking_enabled": True,      # students may book a free seat instantly (first come) ...
+    "direct_booking_respect_queue": True,  # ... but never a seat that waiting round requests ranking this slot need
+    "max_active_bookings_per_student": 6,
+    "max_booking_hours_per_week": 20,
+    "booking_horizon_days": 30,          # how far ahead a direct booking may be made
+    "cancellation_deadline_hours": 1,    # students cannot cancel later than this before the start
+    "default_slot_minutes": 60,          # used by bulk slot generation
+    "checkin_window_minutes": 15,        # check-in opens this long before the start
+    # TeamSync nearby seats
+    "team_seat_adjacency": 8,            # 8 = king moves (diagonal counts), 4 = orthogonal only
+    "team_nearby_max_distance": 2.5,     # fallback "nearby" mode: max euclidean distance between any two seats
+    # FlexiSlot
+    "exchange_window_days": 7,           # exchange_max_per_student counts exchanges inside this rolling window
+    "exchange_proposal_ttl_hours": 24,   # unanswered proposals expire
+    # GPU training
+    "gpu_max_running_per_student": 1,
+    "gpu_max_queued_per_student": 3,
+    "gpu_max_gpus_per_job": 2,
+    "gpu_max_runtime_minutes": 240,
+    "gpu_max_memory_mb": 8192,
+    "gpu_allow_custom_commands": False,  # templates only by default (arbitrary code is a security decision)
 }

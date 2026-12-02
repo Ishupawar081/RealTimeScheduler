@@ -28,9 +28,12 @@ def find_cycles(graph: dict, max_len: int = 4) -> list[list]:
     return cycles
 
 
-def _history_count(db, student_id) -> int:
-    return db.scalar(select(func.count()).select_from(ExchangeHistory)
-                     .where(ExchangeHistory.student_id == student_id)) or 0
+def _history_count(db, student_id, window_days=None) -> int:
+    """Executed exchanges of this student inside the rolling policy window (0 / None = all time)."""
+    q = select(func.count()).select_from(ExchangeHistory).where(ExchangeHistory.student_id == student_id)
+    if window_days:
+        q = q.where(ExchangeHistory.created_at >= utcnow() - timedelta(days=window_days))
+    return db.scalar(q) or 0
 
 
 def validate_cycle(db, booking_ids, now=None, check_versions=None):
@@ -56,7 +59,7 @@ def validate_cycle(db, booking_ids, now=None, check_versions=None):
             raise DomainError(f"booking {bid} changed since the exchange was proposed")
         if b.slot.start_time - now < timedelta(hours=pol["exchange_deadline_hours"]):
             raise DomainError(f"booking {bid} is past the exchange deadline")
-        if _history_count(db, b.student_id) >= pol["exchange_max_per_student"]:
+        if _history_count(db, b.student_id, pol["exchange_window_days"]) >= pol["exchange_max_per_student"]:
             raise DomainError("exchange frequency limit reached for a participant")
     k = len(booking_ids)
     for i, bid in enumerate(booking_ids):
@@ -80,6 +83,15 @@ def create_listing(db, student, booking_id, wanted_slot_ids=None):
         raise DomainError("booking not found", 404)
     if b.status != "confirmed":
         raise DomainError("only confirmed bookings can be listed")
+    if b.team_request_id or b.team_booking_id:
+        raise DomainError("team bookings cannot be exchanged")
+    wanted_slot_ids = list(dict.fromkeys(wanted_slot_ids or []))
+    if wanted_slot_ids:
+        found = set(db.scalars(select(LabSlot.id).where(LabSlot.id.in_(wanted_slot_ids))))
+        if found != set(wanted_slot_ids):
+            raise DomainError("unknown slot in wanted_slot_ids", 404)
+        if b.slot_id in wanted_slot_ids:
+            raise DomainError("you already hold that slot")
     lst = db.scalar(select(ExchangeListing).where(ExchangeListing.booking_id == booking_id))
     if lst:
         lst.active, lst.wanted_slot_ids = True, wanted_slot_ids or []
@@ -92,14 +104,30 @@ def create_listing(db, student, booking_id, wanted_slot_ids=None):
     return lst
 
 
+def unlist(db, student, booking_id):
+    lst = db.scalar(select(ExchangeListing).where(ExchangeListing.booking_id == booking_id,
+                                                  ExchangeListing.student_id == student.id))
+    if not lst or not lst.active:
+        raise DomainError("listing not found", 404)
+    lst.active = False
+    audit(db, student.id, "exchange.unlist", "booking", booking_id)
+    return lst
+
+
 def active_listings(db):
     return list(db.scalars(select(ExchangeListing).join(Booking, Booking.id == ExchangeListing.booking_id)
                            .where(ExchangeListing.active.is_(True), Booking.status == "confirmed")))
 
 
 def _propose(db, student, kind, booking_ids, bks):
+    pol = get_policy(db)
+    dup = [e for e in db.scalars(select(Exchange).where(Exchange.status == "pending"))
+           if sorted(e.booking_ids) == sorted(booking_ids)]
+    if dup:
+        raise DomainError(f"an identical exchange (#{dup[0].id}) is already awaiting consent", 409)
     ex = Exchange(kind=kind, booking_ids=list(booking_ids), created_by=student.id,
-                  snapshot={str(i): bks[i].version for i in booking_ids}, consents=[student.id])
+                  snapshot={str(i): bks[i].version for i in booking_ids}, consents=[student.id],
+                  expires_at=utcnow() + timedelta(hours=pol["exchange_proposal_ttl_hours"]))
     db.add(ex)
     db.flush()
     for bid in booking_ids:
@@ -168,11 +196,14 @@ def consent(db, student, exchange_id):
     ex = db.scalar(select(Exchange).where(Exchange.id == exchange_id).with_for_update())
     if not ex:
         raise DomainError("exchange not found", 404)
-    if ex.status != "pending":
-        raise DomainError(f"exchange is {ex.status}", 409)
     owners = {b.student_id for b in db.scalars(select(Booking).where(Booking.id.in_(ex.booking_ids)))}
     if student.id not in owners:
         raise DomainError("you are not part of this exchange", 403)
+    if ex.status != "pending":
+        return ex                       # terminal: report the final state (failed/executed/...) and its reason
+    if ex.expires_at and ex.expires_at <= utcnow():
+        ex.status, ex.failure_reason, ex.decided_at = "expired", "the proposal expired before everyone consented", utcnow()
+        return ex
     if student.id not in ex.consents:
         ex.consents = ex.consents + [student.id]
     if set(ex.consents) >= owners:
@@ -180,16 +211,50 @@ def consent(db, student, exchange_id):
     return ex
 
 
+def _participants(db, ex):
+    return {b.student_id for b in db.scalars(select(Booking).where(Booking.id.in_(ex.booking_ids)))}
+
+
 def reject(db, student, exchange_id):
-    ex = db.get(Exchange, exchange_id)
+    ex = db.scalar(select(Exchange).where(Exchange.id == exchange_id).with_for_update())
     if not ex or ex.status != "pending":
         raise DomainError("pending exchange not found", 404)
-    owners = {b.student_id for b in db.scalars(select(Booking).where(Booking.id.in_(ex.booking_ids)))}
+    owners = _participants(db, ex)
     if student.id not in owners:
         raise DomainError("you are not part of this exchange", 403)
-    ex.status = "rejected"
+    ex.status, ex.decided_at = "rejected", utcnow()
+    ex.failure_reason = "a participant declined"
+    for sid in owners - {student.id}:
+        notify(db, sid, "exchange_rejected", "A slot exchange you were part of was declined.", exchange_id=ex.id)
     audit(db, student.id, "exchange.reject", "exchange", ex.id)
     return ex
+
+
+def cancel(db, student, exchange_id):
+    """The proposer withdraws a pending proposal."""
+    ex = db.scalar(select(Exchange).where(Exchange.id == exchange_id).with_for_update())
+    if not ex or ex.status != "pending":
+        raise DomainError("pending exchange not found", 404)
+    if ex.created_by != student.id:
+        raise DomainError("only the proposer can cancel this exchange", 403)
+    ex.status, ex.decided_at, ex.failure_reason = "cancelled", utcnow(), "withdrawn by the proposer"
+    for sid in _participants(db, ex) - {student.id}:
+        notify(db, sid, "exchange_cancelled", "A slot exchange proposal was withdrawn.", exchange_id=ex.id)
+    audit(db, student.id, "exchange.cancel", "exchange", ex.id)
+    return ex
+
+
+def expire_exchanges(db, now=None) -> int:
+    now = now or utcnow()
+    n = 0
+    for ex in db.scalars(select(Exchange).where(Exchange.status == "pending", Exchange.expires_at.is_not(None),
+                                                Exchange.expires_at <= now)):
+        ex.status, ex.decided_at = "expired", now
+        ex.failure_reason = "the proposal expired before everyone consented"
+        for sid in _participants(db, ex):
+            notify(db, sid, "exchange_expired", "A slot exchange proposal expired.", exchange_id=ex.id)
+        n += 1
+    return n
 
 
 def execute(db, ex: Exchange):
@@ -204,15 +269,22 @@ def execute(db, ex: Exchange):
         audit(db, None, "exchange.failed", "exchange", ex.id, reason=e.message)
         return ex
     k = len(ex.booking_ids)
-    old = {bid: bks[bid].slot_id for bid in ex.booking_ids}
+    old = {bid: (bks[bid].slot_id, bks[bid].seat_id) for bid in ex.booking_ids}
     new = {bid: old[ex.booking_ids[(i + 1) % k]] for i, bid in enumerate(ex.booking_ids)}
+    # phase 1: CAS on version (guards against concurrent writers even without row locks) and free the seats,
+    # phase 2: move each booking to the (slot, seat) of its successor. Two phases keep the unique
+    # (slot_id, seat_id) index satisfied after every single statement.
     for bid in ex.booking_ids:
-        # CAS on version guards against a concurrent writer even without row locks
         res = db.execute(update(Booking).where(Booking.id == bid, Booking.version == bks[bid].version,
-                         Booking.status == "confirmed")
-                         .values(slot_id=new[bid], version=Booking.version + 1))
+                         Booking.status == "confirmed").values(seat_id=None, version=Booking.version + 1))
         if res.rowcount != 1:
             raise DomainError("concurrent modification; exchange aborted", 409)
+    for bid in ex.booking_ids:
+        db.execute(update(Booking).where(Booking.id == bid).values(slot_id=new[bid][0], seat_id=new[bid][1]))
+    for bid in ex.booking_ids:
+        db.refresh(bks[bid])
+    old = {bid: v[0] for bid, v in old.items()}
+    new = {bid: v[0] for bid, v in new.items()}
     for bid in ex.booking_ids:
         db.add(ExchangeHistory(exchange_id=ex.id, student_id=bks[bid].student_id, booking_id=bid,
                                old_slot_id=old[bid], new_slot_id=new[bid]))
@@ -220,6 +292,10 @@ def execute(db, ex: Exchange):
                exchange_id=ex.id, new_slot_id=new[bid])
     for l in db.scalars(select(ExchangeListing).where(ExchangeListing.booking_id.in_(ex.booking_ids))):
         l.active = False
-    ex.status = "executed"
+    ex.status, ex.decided_at = "executed", utcnow()
+    for other in db.scalars(select(Exchange).where(Exchange.status == "pending", Exchange.id != ex.id)):
+        if set(other.booking_ids) & set(ex.booking_ids):
+            other.status, other.decided_at = "failed", utcnow()
+            other.failure_reason = "a booking in this proposal was exchanged in another executed exchange"
     audit(db, None, "exchange.executed", "exchange", ex.id, bookings=ex.booking_ids)
     return ex

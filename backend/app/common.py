@@ -23,6 +23,23 @@ def set_policy(db, updates: dict) -> dict:
         raise DomainError("ranking_policy must be lexicographic or numeric")
     if not 0 <= float(updates.get("first_time_quota", 0)) <= 1:
         raise DomainError("first_time_quota must be within [0,1]")
+    for k, v in updates.items():
+        default = DEFAULT_POLICY[k]
+        if isinstance(default, bool):
+            if not isinstance(v, bool):
+                raise DomainError(f"{k} must be true/false")
+        elif isinstance(default, (int, float)) and not isinstance(default, bool):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise DomainError(f"{k} must be a number")
+            if v < 0:
+                raise DomainError(f"{k} must be >= 0")
+            if isinstance(default, int) and not isinstance(default, bool):
+                updates[k] = int(v) if float(v).is_integer() else v
+    if "team_seat_adjacency" in updates and updates["team_seat_adjacency"] not in (4, 8):
+        raise DomainError("team_seat_adjacency must be 4 or 8")
+    for k in ("exchange_max_cycle_len",):
+        if k in updates and updates[k] < 2:
+            raise DomainError(f"{k} must be >= 2")
     cur = get_policy(db)
     cur.update(updates)
     row = db.get(SystemConfig, "policy")
@@ -43,3 +60,21 @@ def notify(db, student_id, type_, message, **payload):
     n = Notification(student_id=student_id, type=type_, message=message, payload=payload)
     db.add(n)
     return n
+
+
+def raise_alert(db, severity, kind, message, dedupe_key=None, **detail):
+    """Record an operator alert. With a dedupe_key the alert is created once (until acknowledged + rekeyed)."""
+    from .models import Alert
+    from sqlalchemy.exc import IntegrityError
+    if dedupe_key and db.scalar(select(Alert.id).where(Alert.dedupe_key == dedupe_key)):
+        return None
+    a = Alert(severity=severity, kind=kind, message=message, detail=detail, dedupe_key=dedupe_key)
+    if dedupe_key:
+        try:
+            with db.begin_nested():
+                db.add(a)
+        except IntegrityError:
+            return None
+    else:
+        db.add(a)
+    return a

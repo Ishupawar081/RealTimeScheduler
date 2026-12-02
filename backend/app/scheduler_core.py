@@ -31,15 +31,27 @@ def lottery(seed: int, round_id: int, student_id: int) -> int:
     return int.from_bytes(h[:8], "big")
 
 
-def numeric_priority(c: Candidate) -> int:
-    """P_i = 100*U_i + 10*W_i + 5*A_i (experimental alternative from the HLD)."""
-    return 100 * int(c.missed_prev) + 10 * c.consecutive + 5 * c.total_failures + 50 * int(c.aged)
+DEFAULT_WEIGHTS = {"missed_previous": 100, "consecutive_failures": 10, "total_failures": 5, "aging": 50}
 
 
-def rank(cands, policy="lexicographic", seed=0, round_id=0):
+def numeric_priority(c: Candidate, weights=None) -> float:
+    """P_i = 100*U_i + 10*W_i + 5*A_i (+50 aged) by default (HLD alternative); weights are admin-configurable."""
+    w = {**DEFAULT_WEIGHTS, **(weights or {})}
+    return (w["missed_previous"] * int(c.missed_prev) + w["consecutive_failures"] * c.consecutive
+            + w["total_failures"] * c.total_failures + w["aging"] * int(c.aged))
+
+
+def weights_from_policy(pol: dict) -> dict:
+    return {"missed_previous": pol.get("weight_missed_previous", 100),
+            "consecutive_failures": pol.get("weight_consecutive_failures", 10),
+            "total_failures": pol.get("weight_total_failures", 5),
+            "aging": pol.get("weight_aging", 50)}
+
+
+def rank(cands, policy="lexicographic", seed=0, round_id=0, weights=None):
     """Sort best-first. Deterministic for fixed (seed, round_id)."""
     if policy == "numeric":
-        key = lambda c: (-numeric_priority(c), lottery(seed, round_id, c.student_id))
+        key = lambda c: (-numeric_priority(c, weights), lottery(seed, round_id, c.student_id))
     else:  # lexicographic: missed-previous, consecutive failures, [already-allocated last], lottery
         key = lambda c: (-int(c.aged), -int(c.missed_prev), -c.consecutive, int(c.received_in_window > 0),
                          lottery(seed, round_id, c.student_id))
@@ -175,12 +187,13 @@ class TeamCandidate(Candidate):
     granted: int = 0                                 # seats actually granted (set by allocate_with_teams)
 
 
-def allocate_with_teams(cands, teams, caps, policy="lexicographic", quota=0.0, seed=0, round_id=0, optimize=True):
+def allocate_with_teams(cands, teams, caps, policy="lexicographic", quota=0.0, seed=0, round_id=0, optimize=True,
+                        weights=None):
     """Fairness-aware allocation of individuals and all-or-nothing team blocks in ONE priority order.
     A team block is admitted only if every previously admitted individual stays matchable, so a
     lower-ranked entity never displaces a higher-ranked one.
     Returns (assignment {student: slot}, team_assignment {-team_id: block}, reasons, remaining_caps)."""
-    ranked = rank(list(cands) + list(teams), policy, seed, round_id)
+    ranked = rank(list(cands) + list(teams), policy, seed, round_id, weights)
     caps = dict(caps)
     matcher = Matcher(caps)
     admitted = {}                    # individuals only

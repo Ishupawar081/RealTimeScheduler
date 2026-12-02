@@ -4,12 +4,14 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
-from . import cache, availability as av, exchange as fx, scheduling as sch, teams as tm
+from . import cache, availability as av, autoalloc, exchange as fx, scheduling as sch, teams as tm
+from .seats import active_seat_count
 from .analytics import run_comparison
 from .auth import current_user, hash_password, make_token, require_admin, verify_password
 from .config import settings
 from .common import DomainError, audit, get_policy, set_policy
 from .db import SessionLocal, get_db
+from .models import (Alert, ExceptionRequest, GpuDevice, TrainingJob)
 from .models import (AllocationExplanation, AllocationRound, AuditLog, Booking, BookingRequest, Exchange,
                      ExchangeHistory, ExchangeListing, Lab, Offer, Team, TeamBookingRequest, TeamMember, LabSlot, Notification, SimulationRun, Student,
                      StudentAvailability, StudentFairness, utcnow)
@@ -28,7 +30,7 @@ def commit(db):
 def slot_dict(db, s: LabSlot):
     rem = sch.remaining_capacity(db, [s.id])[s.id]
     return {"id": s.id, "lab_id": s.lab_id, "lab": s.lab.name, "start": s.start_time, "end": s.end_time,
-            "capacity": s.capacity, "remaining": rem, "equipment": s.lab.equipment}
+            "capacity": s.capacity, "remaining": rem, "equipment": s.lab.equipment, "status": s.status}
 
 
 # ---------------------------------------------------------------- auth
@@ -70,6 +72,8 @@ def login(body: LoginIn, request: Request, db=Depends(get_db)):
     s = db.scalar(select(Student).where(Student.email == body.email.lower()))
     if not s or not verify_password(body.password, s.password_hash):
         raise HTTPException(401, "invalid credentials")
+    if s.active is False:
+        raise HTTPException(403, "account deactivated; contact the lab administrator")
     return {"token": make_token(s), "role": s.role}
 
 
@@ -101,12 +105,19 @@ class SlotIn(BaseModel):
 
 @router.get("/labs")
 def labs(db=Depends(get_db), user=Depends(current_user)):
-    return list(db.scalars(select(Lab).order_by(Lab.id)))
+    rows = list(db.scalars(select(Lab).order_by(Lab.id)))
+    if user.role != "admin":
+        rows = [l for l in rows if l.active is not False]
+    return [{"id": l.id, "name": l.name, "location": l.location, "equipment": l.equipment, "seats": l.seats,
+             "active": l.active, "description": l.description, "seat_count": active_seat_count(db, l.id)}
+            for l in rows]
 
 
 @router.get("/slots")
 def slots(lab_id: int | None = None, db=Depends(get_db), user=Depends(current_user)):
-    q = select(LabSlot).where(LabSlot.status == "open", LabSlot.start_time > utcnow()).order_by(LabSlot.start_time)
+    q = (select(LabSlot).join(Lab, Lab.id == LabSlot.lab_id)
+         .where(LabSlot.status == "open", LabSlot.start_time > utcnow(), Lab.active.is_not(False))
+         .order_by(LabSlot.start_time).limit(500))
     if lab_id:
         q = q.where(LabSlot.lab_id == lab_id)
     return [slot_dict(db, s) for s in db.scalars(q)]
@@ -131,6 +142,11 @@ def create_lab(body: LabIn, db=Depends(get_db), admin=Depends(require_admin)):
 def create_slot(body: SlotIn, db=Depends(get_db), admin=Depends(require_admin)):
     if body.end <= body.start or not db.get(Lab, body.lab_id):
         raise HTTPException(400, "invalid slot")
+    seats = active_seat_count(db, body.lab_id)
+    if seats and body.capacity > seats:
+        raise HTTPException(400, f"capacity {body.capacity} exceeds the {seats} active seats of this lab")
+    if db.scalar(select(LabSlot.id).where(LabSlot.lab_id == body.lab_id, LabSlot.start_time == body.start)):
+        raise HTTPException(409, "this lab already has a slot starting at that time")
     s = LabSlot(lab_id=body.lab_id, start_time=body.start, end_time=body.end, capacity=body.capacity)
     db.add(s)
     db.flush()
@@ -166,10 +182,24 @@ def admin_create_round(body: RoundIn, db=Depends(get_db), admin=Depends(require_
 
 @router.post("/admin/rounds/{round_id}/run")
 def admin_run_round(round_id: int, db=Depends(get_db), admin=Depends(require_admin)):
-    out = sch.run_round(db, round_id)
-    if out is None:
+    """'Run now' goes through the same locked, logged path as the automatic scheduler."""
+    rnd = db.get(AllocationRound, round_id)
+    if not rnd:
+        raise HTTPException(404, "round not found")
+    if rnd.status == "completed":
         raise HTTPException(409, "round not runnable (already completed or claimed)")
-    return out
+    try:
+        r = autoalloc.run_cycle(db, "manual", round_id=round_id)
+    except DomainError as e:
+        raise HTTPException(e.status, e.message)
+    if r.status == "skipped":
+        raise HTTPException(409, "round not runnable (already completed or claimed)")
+    if r.status == "failed":
+        raise HTTPException(500, f"allocation failed: {r.error}")
+    audit(db, admin.id, "round.run_now", "round", round_id, run_id=r.id)
+    db.commit()
+    return autoalloc.run_dict(r) | {"round_id": round_id, "unsuccessful": r.rejected,
+                                    "team_unsuccessful": r.team_rejected}
 
 
 @router.post("/requests", status_code=201)
@@ -230,8 +260,10 @@ def waitlist_position(db=Depends(get_db), user=Depends(current_user)):
     from .scheduler_core import rank
     reqs = list(db.scalars(select(BookingRequest).where(BookingRequest.round_id == rnd.id,
                                                          BookingRequest.status == "waiting")))
-    cands, _ = sch.build_candidates(db, reqs, {}, rnd.number, get_policy(db)["fairness_window_rounds"])
-    order = [c.student_id for c in rank(cands, rnd.policy, rnd.seed, rnd.id)]
+    from .scheduler_core import weights_from_policy
+    pol = get_policy(db)
+    cands, _ = sch.build_candidates(db, reqs, {}, rnd.number, pol["fairness_window_rounds"])
+    order = [c.student_id for c in rank(cands, rnd.policy, rnd.seed, rnd.id, weights_from_policy(pol))]
     return {"position": order.index(user.id) + 1, "of": len(order)}
 
 
@@ -239,8 +271,13 @@ def waitlist_position(db=Depends(get_db), user=Depends(current_user)):
 @router.get("/bookings/mine")
 def my_bookings(db=Depends(get_db), user=Depends(current_user)):
     rows = db.scalars(select(Booking).where(Booking.student_id == user.id).order_by(Booking.id.desc()))
+    listed = set(db.scalars(select(ExchangeListing.booking_id).where(ExchangeListing.student_id == user.id,
+                                                                     ExchangeListing.active.is_(True))))
     return [{"id": b.id, "status": b.status, "source": b.source, "version": b.version,
              "attendance_state": b.attendance_state, "team_request_id": b.team_request_id,
+             "team_booking_id": b.team_booking_id, "seat_id": b.seat_id, "seat": b.seat.label if b.seat_id else None,
+             "presence": b.presence, "checked_in_at": b.checked_in_at, "listed": b.id in listed,
+             "created_at": b.created_at, "cancelled_at": b.cancelled_at,
              "slot": slot_dict(db, b.slot)} for b in rows]
 
 
@@ -320,7 +357,8 @@ class CycleIn(BaseModel):
 
 def ex_dict(e: Exchange):
     return {"id": e.id, "kind": e.kind, "booking_ids": e.booking_ids, "status": e.status,
-            "consents": e.consents, "failure_reason": e.failure_reason}
+            "consents": e.consents, "failure_reason": e.failure_reason, "created_by": e.created_by,
+            "created_at": e.created_at, "expires_at": e.expires_at, "decided_at": e.decided_at}
 
 
 def _fx(db, fn, *a):
@@ -337,6 +375,26 @@ def _fx(db, fn, *a):
 def list_for_exchange(body: ListingIn, db=Depends(get_db), user=Depends(current_user)):
     l = _fx(db, fx.create_listing, user, body.booking_id, body.wanted_slot_ids)
     return {"id": l.id}
+
+
+@router.delete("/exchange/listings/{booking_id}")
+def unlist(booking_id: int, db=Depends(get_db), user=Depends(current_user)):
+    _fx(db, fx.unlist, user, booking_id)
+    return {"ok": True}
+
+
+@router.get("/exchange/listings/mine")
+def my_listings(db=Depends(get_db), user=Depends(current_user)):
+    out = []
+    for l in db.scalars(select(ExchangeListing).where(ExchangeListing.student_id == user.id,
+                                                      ExchangeListing.active.is_(True))):
+        b = db.get(Booking, l.booking_id)
+        if b.status == "confirmed":
+            out.append({"listing_id": l.id, "booking_id": l.booking_id, "slot": slot_dict(db, b.slot),
+                        "wanted_slot_ids": l.wanted_slot_ids,
+                        "wanted": [slot_dict(db, s) for s in db.scalars(select(LabSlot).where(
+                            LabSlot.id.in_(l.wanted_slot_ids or [])))]})
+    return out
 
 
 @router.get("/exchange/listings")
@@ -375,6 +433,22 @@ def reject(eid: int, db=Depends(get_db), user=Depends(current_user)):
     return ex_dict(_fx(db, fx.reject, user, eid))
 
 
+@router.post("/exchange/{eid}/cancel")
+def cancel_exchange(eid: int, db=Depends(get_db), user=Depends(current_user)):
+    return ex_dict(_fx(db, fx.cancel, user, eid))
+
+
+@router.get("/exchange/mine")
+def my_exchanges(db=Depends(get_db), user=Depends(current_user)):
+    """Every exchange (any status) that involves one of my bookings: the full proposal history."""
+    mine = set(db.scalars(select(Booking.id).where(Booking.student_id == user.id)))
+    out = []
+    for e in db.scalars(select(Exchange).order_by(Exchange.id.desc()).limit(300)):
+        if mine & set(e.booking_ids) or e.created_by == user.id:
+            out.append(ex_dict(e) | {"i_consented": user.id in e.consents, "i_proposed": e.created_by == user.id})
+    return out
+
+
 @router.get("/exchange/pending")
 def ex_pending(db=Depends(get_db), user=Depends(current_user)):
     """Pending proposals that involve one of MY bookings (so the UI can offer consent / reject)."""
@@ -382,8 +456,15 @@ def ex_pending(db=Depends(get_db), user=Depends(current_user)):
     out = []
     for e in db.scalars(select(Exchange).where(Exchange.status == "pending").order_by(Exchange.id.desc())):
         if mine & set(e.booking_ids):
-            out.append(ex_dict(e) | {"i_consented": user.id in e.consents,
-                                     "slots": [slot_dict(db, db.get(Booking, b).slot) for b in e.booking_ids]})
+            bks = [db.get(Booking, b) for b in e.booking_ids]
+            k = len(bks)
+            mine_idx = [i for i, b in enumerate(bks) if b.student_id == user.id]
+            give = slot_dict(db, bks[mine_idx[0]].slot) if mine_idx else None
+            get = slot_dict(db, bks[(mine_idx[0] + 1) % k].slot) if mine_idx else None
+            out.append(ex_dict(e) | {"i_consented": user.id in e.consents, "i_proposed": e.created_by == user.id,
+                                     "participants": k, "consented": len(set(e.consents)),
+                                     "you_give": give, "you_get": get,
+                                     "slots": [slot_dict(db, b.slot) for b in bks]})
     return out
 
 
@@ -391,8 +472,12 @@ def ex_pending(db=Depends(get_db), user=Depends(current_user)):
 def ex_history(db=Depends(get_db), user=Depends(current_user)):
     rows = db.scalars(select(ExchangeHistory).where(ExchangeHistory.student_id == user.id)
                       .order_by(ExchangeHistory.id.desc()))
+    def brief(sid):
+        sl = db.get(LabSlot, sid)
+        return sl and {"id": sl.id, "lab": sl.lab.name, "start": sl.start_time}
     return [{"exchange_id": r.exchange_id, "booking_id": r.booking_id, "old_slot_id": r.old_slot_id,
-             "new_slot_id": r.new_slot_id, "at": r.created_at} for r in rows]
+             "new_slot_id": r.new_slot_id, "old_slot": brief(r.old_slot_id), "new_slot": brief(r.new_slot_id),
+             "at": r.created_at} for r in rows]
 
 
 # ---------------------------------------------------------------- admin
@@ -470,15 +555,33 @@ def admin_requests(status: str | None = None, db=Depends(get_db), admin=Depends(
     q = select(BookingRequest).order_by(BookingRequest.id.desc()).limit(500)
     if status:
         q = q.where(BookingRequest.status == status)
-    return [{"id": r.id, "student_id": r.student_id, "round_id": r.round_id, "status": r.status}
-            for r in db.scalars(q)]
+    names = dict(db.execute(select(Student.id, Student.name)).all())
+    return [{"id": r.id, "student_id": r.student_id, "student": names.get(r.student_id), "round_id": r.round_id,
+             "status": r.status, "preferences": [p.slot_id for p in r.preferences], "submitted_at": r.submitted_at,
+             "carried": bool(r.carried_from_id)} for r in db.scalars(q)]
 
 
 # ---------------------------------------------------------------- notifications + SSE
 @router.get("/notifications")
 def notifications(after_id: int = 0, db=Depends(get_db), user=Depends(current_user)):
     return list(db.scalars(select(Notification).where(Notification.student_id == user.id,
-                                                      Notification.id > after_id).order_by(Notification.id)))
+                                                      Notification.id > after_id).order_by(Notification.id)
+                           .limit(500)))
+
+
+@router.get("/notifications/unread")
+def unread(db=Depends(get_db), user=Depends(current_user)):
+    return {"unread": db.scalar(select(func.count()).select_from(Notification).where(
+        Notification.student_id == user.id, Notification.read_at.is_(None)))}
+
+
+@router.post("/notifications/read-all")
+def read_all(db=Depends(get_db), user=Depends(current_user)):
+    from sqlalchemy import update
+    db.execute(update(Notification).where(Notification.student_id == user.id, Notification.read_at.is_(None))
+               .values(read_at=utcnow()))
+    db.commit()
+    return {"ok": True}
 
 
 def fetch_events(db, student_id, after_id, limit=100):
@@ -665,6 +768,11 @@ def stats(db=Depends(get_db), admin=Depends(require_admin)):
             "pending_notifications": n(Notification, Notification.delivery_status == "pending"),
             "pending_exchanges": n(Exchange, Exchange.status == "pending"),
             "current_round": rnd and {"id": rnd.id, "number": rnd.number, "deadline": rnd.deadline},
+            "open_alerts": n(Alert, Alert.acknowledged_at.is_(None)),
+            "pending_exceptions": n(ExceptionRequest, ExceptionRequest.status == "pending"),
+            "gpu_queued": n(TrainingJob, TrainingJob.status == "queued"),
+            "gpu_running": n(TrainingJob, TrainingJob.status == "running"),
+            "gpu_devices_online": n(GpuDevice, GpuDevice.status == "online"),
             "redis": cache.status(), "database": "up"}
 
 
@@ -680,9 +788,12 @@ def admin_bookings(status: str | None = None, db=Depends(get_db), admin=Depends(
     q = select(Booking).order_by(Booking.id.desc()).limit(300)
     if status:
         q = q.where(Booking.status == status)
-    return [{"id": b.id, "student_id": b.student_id, "slot_id": b.slot_id, "lab": b.slot.lab.name,
-             "start": b.slot.start_time, "status": b.status, "source": b.source,
-             "attendance_state": b.attendance_state, "team_request_id": b.team_request_id} for b in db.scalars(q)]
+    names = dict(db.execute(select(Student.id, Student.name)).all())
+    return [{"id": b.id, "student_id": b.student_id, "student": names.get(b.student_id), "slot_id": b.slot_id,
+             "lab": b.slot.lab.name, "start": b.slot.start_time, "status": b.status, "source": b.source,
+             "seat": b.seat.label if b.seat_id else None, "presence": b.presence,
+             "attendance_state": b.attendance_state, "team_request_id": b.team_request_id,
+             "team_booking_id": b.team_booking_id} for b in db.scalars(q)]
 
 
 @router.get("/admin/team-requests")

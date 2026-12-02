@@ -39,6 +39,8 @@ def current_user(authorization: str | None = Header(None), token: str | None = Q
     user = db.get(Student, int(data["sub"]))
     if not user:
         raise HTTPException(401, "unknown user")
+    if user.active is False:
+        raise HTTPException(403, "account deactivated; contact the lab administrator")
     return user
 
 

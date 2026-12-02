@@ -8,7 +8,7 @@ from .config import settings
 from .intervals import IntervalIndex
 from .models import (Offer, TeamBookingRequest, AllocationExplanation, AllocationHistory, AllocationRound, Booking, BookingPreference,
                      BookingRequest, Event, LabSlot, Student, StudentAvailability, StudentFairness, utcnow)
-from .scheduler_core import Candidate, allocate, allocate_with_teams, rank
+from .scheduler_core import Candidate, allocate, allocate_with_teams, rank, weights_from_policy
 
 WORKER_ID = f"proc-{__import__('os').getpid()}"
 
@@ -151,6 +151,11 @@ def submit_request(db, student: Student, prefs: list[int], idem_key=None, min_du
         raise DomainError("duplicate slots in preferences")
     if not prefs and not accept_any:
         raise DomainError("provide at least one preferred slot or accept_any")
+    pol = get_policy(db)
+    active = db.scalar(select(func.count()).select_from(Booking).join(LabSlot, LabSlot.id == Booking.slot_id).where(
+        Booking.student_id == student.id, Booking.status == "confirmed", LabSlot.end_time > utcnow()))
+    if active >= pol["max_active_bookings_per_student"]:
+        raise DomainError(f"booking limit reached: at most {pol['max_active_bookings_per_student']} active bookings", 409)
     existing = db.scalar(select(BookingRequest).where(
         BookingRequest.student_id == student.id,
         (BookingRequest.idempotency_key == idem_key) if idem_key else (BookingRequest.round_id == rnd.id)))
@@ -208,14 +213,14 @@ def due_rounds(db, now):
         ((AllocationRound.status == "processing") & (AllocationRound.lease_until < now)))))
 
 
-def run_round(db, round_id, worker_id=WORKER_ID, now=None) -> dict | None:
+def run_round(db, round_id, worker_id=WORKER_ID, now=None, next_interval_minutes=None) -> dict | None:
     """Closes a round and allocates. All writes + completion commit atomically, so a crash
     mid-way leaves nothing behind and the expired lease lets another worker retry safely."""
     now = now or utcnow()
     if not claim_round(db, round_id, worker_id, now):
         return None
     try:
-        summary = _execute_round(db, round_id, now)
+        summary = _execute_round(db, round_id, now, next_interval_minutes)
         db.commit()
         return summary
     except Exception:
@@ -227,7 +232,8 @@ def run_round(db, round_id, worker_id=WORKER_ID, now=None) -> dict | None:
         raise
 
 
-def _execute_round(db, round_id, now) -> dict:
+def _execute_round(db, round_id, now, next_interval_minutes=None) -> dict:
+    from .seats import SeatPicker
     rnd = db.scalar(select(AllocationRound).where(AllocationRound.id == round_id).with_for_update())
     pol = get_policy(db)
     reqs = list(db.scalars(select(BookingRequest).where(
@@ -245,19 +251,21 @@ def _execute_round(db, round_id, now) -> dict:
     tcands, members_of, team_why = tm.build_team_candidates(db, treqs, slots_by_id, rnd.number,
                                                             pol["fairness_window_rounds"], rnd.policy)
     assignment, team_assign, reasons, _ = allocate_with_teams(cands, tcands, caps, rnd.policy,
-                                                              rnd.first_time_quota, rnd.seed, rnd.id)
+                                                              rnd.first_time_quota, rnd.seed, rnd.id,
+                                                              weights=weights_from_policy(pol))
+    picker = SeatPicker(db)
+    interval = next_interval_minutes or pol["round_interval_minutes"]
     nxt_holder = []
 
     def next_round():
         if not nxt_holder:
             nx = db.scalar(select(AllocationRound).where(AllocationRound.number > rnd.number,
                            AllocationRound.status == "open").order_by(AllocationRound.number).limit(1))
-            nxt_holder.append(nx or create_round(db, now + timedelta(minutes=pol["round_interval_minutes"]),
-                                                 actor=None))
+            nxt_holder.append(nx or create_round(db, now + timedelta(minutes=interval), actor=None))
         return nxt_holder[0]
 
     t_ok, t_fail = tm.apply_team_results(db, rnd, now, treqs, members_of, team_assign, reasons, team_why,
-                                         next_round, tcands)
+                                         next_round, tcands, picker)
     by_student = {r.student_id: r for r in reqs}
     cand_by = {c.student_id: c for c in cands}
     n_alloc = n_fail = 0
@@ -267,7 +275,8 @@ def _execute_round(db, round_id, now) -> dict:
         slot_id = assignment.get(sid)
         if slot_id is not None:
             req.status = "allocated"
-            db.add(Booking(student_id=sid, slot_id=slot_id, request_id=req.id, source="round"))
+            db.add(Booking(student_id=sid, slot_id=slot_id, request_id=req.id, source="round",
+                           seat_id=picker.take(slot_id)))
             ranks = {p.slot_id: p.rank for p in req.preferences}
             code = reasons[sid]
             text_ = {"first_time_quota": "Allocated through the reserved first-time student quota.",
@@ -311,26 +320,36 @@ def _execute_round(db, round_id, now) -> dict:
     audit(db, None, "round.complete", "round", rnd.id, allocated=n_alloc, unsuccessful=n_fail,
           team_allocated=t_ok, team_unsuccessful=t_fail)
     return {"round_id": rnd.id, "allocated": n_alloc, "unsuccessful": n_fail,
-            "team_allocated": t_ok, "team_unsuccessful": t_fail}
+            "team_allocated": t_ok, "team_unsuccessful": t_fail, "pending": len(reqs) + len(treqs),
+            "capacity": sum(caps.values()), "next_round_id": nxt_holder[0].id if nxt_holder else None}
 
 
 # ------------------------------------------------------------------ cancellation + event handling
-def cancel_booking(db, student: Student, booking_id: int) -> Event | None:
+def cancel_booking(db, student: Student, booking_id: int, by_admin=False) -> Event | None:
     now = utcnow()
     pre = db.get(Booking, booking_id)
-    if pre and pre.student_id == student.id and pre.team_request_id:
+    if not by_admin and pre and pre.student_id == student.id and (pre.team_request_id or pre.team_booking_id):
         raise DomainError("this is a team booking: the team leader cancels it (or the leader removes you)", 409)
+    if not by_admin and pre and pre.student_id == student.id and pre.status == "confirmed":
+        hrs = get_policy(db)["cancellation_deadline_hours"]
+        if pre.slot.start_time - now < timedelta(hours=hrs):
+            raise DomainError(f"bookings cannot be cancelled less than {hrs} h before the start", 409)
+    owner_id = pre.student_id if (by_admin and pre) else student.id
     res = db.execute(update(Booking).where(
-        Booking.id == booking_id, Booking.student_id == student.id, Booking.status == "confirmed")
+        Booking.id == booking_id, Booking.student_id == owner_id, Booking.status == "confirmed")
         .values(status="cancelled", cancelled_at=now, version=Booking.version + 1))
     if res.rowcount == 0:
         raise DomainError("booking not found or already cancelled", 404)
     b = db.get(Booking, booking_id)
+    db.refresh(b)
+    invalidate_exchanges(db, [booking_id], "a booking in this exchange was cancelled")
     ev = Event(key=f"slot_released:{booking_id}", type="slot_released",
                payload={"slot_id": b.slot_id, "booking_id": booking_id})
     db.add(ev)
-    notify(db, student.id, "booking_cancelled", "Your booking was cancelled.", booking_id=booking_id)
-    audit(db, student.id, "booking.cancel", "booking", booking_id)
+    notify(db, owner_id, "booking_cancelled",
+           "Your booking was cancelled by an administrator." if by_admin else "Your booking was cancelled.",
+           booking_id=booking_id)
+    audit(db, student.id, "booking.admin_cancel" if by_admin else "booking.cancel", "booking", booking_id)
     db.flush()
     return ev
 
@@ -345,10 +364,20 @@ def claim_event(db, event_id, now=None) -> bool:
     return res.rowcount == 1
 
 
+def invalidate_exchanges(db, booking_ids, reason):
+    """Pending exchange proposals touching these bookings can never execute any more: fail them now."""
+    from .models import Exchange
+    ids = set(booking_ids)
+    for ex in db.scalars(select(Exchange).where(Exchange.status == "pending")):
+        if ids & set(ex.booking_ids):
+            ex.status, ex.failure_reason, ex.decided_at = "failed", reason, utcnow()
+
+
 def grant_seat(db, req, slot_id, source, event_key, explanation_code, explanation_text):
     """Confirm a seat for a waiting request (used by cancellation reallocation and offer acceptance)."""
+    from .seats import SeatPicker
     db.add(Booking(student_id=req.student_id, slot_id=slot_id, request_id=req.id, source=source,
-                   event_key=event_key))
+                   event_key=event_key, seat_id=SeatPicker(db).take(slot_id)))
     req.status = "allocated"
     apply_outcome_to_fairness(get_fairness(db, req.student_id), True)
     db.add(AllocationHistory(student_id=req.student_id, round_id=req.round_id, request_id=req.id,
@@ -385,7 +414,7 @@ def handle_event(db, event_id, now=None) -> dict | None:
                                         pol["fairness_window_rounds"], only_slot=slot_id)
             eligible = [c for c in cands if slot_id in c.edges]
             if eligible:
-                top = rank(eligible, rnd.policy, rnd.seed, rnd.id)[0]
+                top = rank(eligible, rnd.policy, rnd.seed, rnd.id, weights_from_policy(pol))[0]
                 req = next(r for r in waiting if r.student_id == top.student_id)
                 stu = db.get(Student, req.student_id)
                 window = pol["offer_window_minutes"]

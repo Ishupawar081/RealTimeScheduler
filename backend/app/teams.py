@@ -12,7 +12,7 @@ from sqlalchemy import select, update, func
 from sqlalchemy.exc import IntegrityError
 from .common import DomainError, audit, get_policy, notify
 from .models import (AllocationExplanation, AllocationHistory, Booking, BookingRequest, Event, LabSlot, Student,
-                     Team, TeamBookingRequest, TeamMember, utcnow)
+                     Team, TeamBooking, TeamBookingRequest, TeamMember, utcnow)
 from .scheduler_core import Candidate, TeamCandidate, rank
 
 
@@ -108,6 +108,9 @@ def remove_member(db, leader, team_id, student_id) -> list[int]:
     ids = _release_bookings(db, db.scalars(select(Booking).where(
         Booking.student_id == student_id, Booking.status == "confirmed",
         Booking.team_request_id.in_(select(TeamBookingRequest.id).where(TeamBookingRequest.team_id == team_id)))))
+    ids += _release_bookings(db, db.scalars(select(Booking).where(
+        Booking.student_id == student_id, Booking.status == "confirmed",
+        Booking.team_booking_id.in_(select(TeamBooking.id).where(TeamBooking.team_id == team_id)))))
     audit(db, leader.id, "team.remove", "team", team_id, student=student_id)
     return ids
 
@@ -256,7 +259,7 @@ def build_team_candidates(db, treqs, slots_by_id, round_number, window, policy):
     return out, members_of, why
 
 
-def apply_team_results(db, rnd, now, treqs, members_of, team_assign, reasons, why, next_round, tcands=()):
+def apply_team_results(db, rnd, now, treqs, members_of, team_assign, reasons, why, next_round, tcands=(), picker=None):
     """Writes bookings/history/fairness for every member. Returns (allocated, unsuccessful) counts."""
     from .scheduling import apply_outcome_to_fairness, get_fairness
     n_ok = n_fail = 0
@@ -289,7 +292,8 @@ def apply_team_results(db, rnd, now, treqs, members_of, team_assign, reasons, wh
             got = m in seated
             if got:
                 for slot_id in block:
-                    db.add(Booking(student_id=m, slot_id=slot_id, team_request_id=tr.id, source="team"))
+                    db.add(Booking(student_id=m, slot_id=slot_id, team_request_id=tr.id, source="team",
+                                   seat_id=picker.take(slot_id) if picker else None))
             apply_outcome_to_fairness(get_fairness(db, m), got)
             db.add(AllocationHistory(student_id=m, round_id=rnd.id, team_request_id=tr.id,
                                      outcome="allocated" if got else "unsuccessful",
@@ -307,3 +311,31 @@ def apply_team_results(db, rnd, now, treqs, members_of, team_assign, reasons, wh
                                       consecutive_slots=tr.consecutive_slots, start_slot_ids=tr.start_slot_ids,
                                       required_equipment=tr.required_equipment, carried_from_id=tr.id))
     return n_ok, n_fail
+
+
+def cancel_group_booking(db, leader, team_booking_id, by_admin=False) -> list[int]:
+    """Cancels a TeamSync direct booking (either variant) as a whole; seats go back to the waitlist."""
+    from datetime import timedelta
+    from .common import get_policy
+    tb = db.scalar(select(TeamBooking).where(TeamBooking.id == team_booking_id).with_for_update())
+    if not tb:
+        raise DomainError("team booking not found", 404)
+    if not by_admin:
+        _leader(db, leader, tb.team_id)
+    if tb.status != "confirmed":
+        raise DomainError("team booking is not active", 409)
+    first = min(db.scalars(select(LabSlot.start_time).where(LabSlot.id.in_(tb.slot_ids))))
+    hrs = get_policy(db)["cancellation_deadline_hours"]
+    if not by_admin and first - utcnow() < timedelta(hours=hrs):
+        raise DomainError(f"cannot cancel less than {hrs} h before the start", 409)
+    tb.status, tb.cancelled_at = "cancelled", utcnow()
+    ids = _release_bookings(db, db.scalars(select(Booking).where(Booking.team_booking_id == tb.id,
+                                                                  Booking.status == "confirmed")))
+    audit(db, leader.id, "teamsync.cancel", "team_booking", tb.id, by_admin=by_admin)
+    return ids
+
+
+def team_bookings_for(db, student_id):
+    team_ids = select(TeamMember.team_id).where(TeamMember.student_id == student_id, TeamMember.status == "member")
+    return list(db.scalars(select(TeamBooking).where(TeamBooking.team_id.in_(team_ids))
+                           .order_by(TeamBooking.id.desc())))

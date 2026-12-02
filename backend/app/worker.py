@@ -8,7 +8,8 @@ from .db import SessionLocal
 from . import cache
 from .main import init_db, setup_logging
 from .models import Notification, utcnow
-from . import availability as av, scheduling as sch
+from . import admin_ops, autoalloc, availability as av, exchange as fx, gpu, scheduling as sch
+from .common import raise_alert
 
 log = logging.getLogger("worker")
 _stop = False
@@ -19,13 +20,20 @@ def deliver(n: Notification):
     log.info("deliver notification %s to student %s", n.id, n.student_id)
 
 
+_last_integrity = 0.0
+
+
 def tick(db):
+    global _last_integrity
     now = utcnow()
-    for rid in sch.due_rounds(db, now):
-        out = sch.run_round(db, rid)
-        if out:
-            log.info("round complete %s", out)
+    for run in autoalloc.tick(db, now):  # periodic + deadline allocation, distributed lease, every run logged
+        log.info("allocation run %s %s: allocated=%s rejected=%s", run.id, run.status, run.allocated, run.rejected)
     av.expire_offers(db, now)            # offer expiry cascades to the next eligible waiting student
+    fx.expire_exchanges(db, now)         # unanswered FlexiSlot proposals
+    gpu.recover_stale(db, now)           # training jobs whose runner died -> requeued, devices freed
+    if time.time() - _last_integrity > 60:
+        admin_ops.integrity_check(db, now)
+        _last_integrity = time.time()
     av.process_confirmations(db, now)    # reminder -> at-risk -> (policy-gated) release
     db.commit()
     for eid in sch.pending_events(db, now):
@@ -55,8 +63,15 @@ def main():
         try:
             with SessionLocal() as db:
                 tick(db)
-        except Exception:
+        except Exception as e:
             log.exception("tick failed")
+            try:
+                with SessionLocal() as db:
+                    raise_alert(db, "critical", "worker_error", f"Background worker tick failed: {type(e).__name__}: {e}",
+                                dedupe_key=f"worker_error:{type(e).__name__}:{utcnow():%Y%m%d%H}")
+                    db.commit()
+            except Exception:
+                log.exception("could not record alert")
         time.sleep(settings.worker_poll_seconds)
     log.info("worker stopped gracefully")
 

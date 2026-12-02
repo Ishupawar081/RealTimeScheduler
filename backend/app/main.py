@@ -6,6 +6,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from . import cache
 from .api import router
+from .api_ext import router as ext_router
 from .auth import hash_password
 from .common import DomainError
 from .config import settings
@@ -39,9 +40,12 @@ def init_db():
 
 def create_app() -> FastAPI:
     setup_logging()
-    app = FastAPI(title="RealTimeScheduler", version="0.1.0")
+    app = FastAPI(title="RealTimeScheduler", version="2.0.0",
+                  description="Fairness-aware lab, seat and GPU scheduling. All /api routes need a Bearer token "
+                              "from /api/auth/login except register/login.")
     cache.install_publish_hooks()
     app.include_router(router)
+    app.include_router(ext_router)
 
     @app.on_event("startup")
     def _startup():
