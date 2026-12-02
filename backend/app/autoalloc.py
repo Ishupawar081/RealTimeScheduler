@@ -26,7 +26,7 @@ from . import scheduling as sch
 
 log = logging.getLogger("autoalloc")
 NAME = "auto_allocation"
-OWNER = f"{os.uname().nodename}-{os.getpid()}"
+OWNER = f"{__import__('socket').gethostname()}-{os.getpid()}"
 DEFAULT_INTERVAL = 5
 
 
