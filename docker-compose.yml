@@ -1,0 +1,64 @@
+# Usage:  cp .env.example .env && docker compose up --build --scale backend=3
+# UI + API: http://localhost:8080      API docs: http://localhost:8080/docs
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: rts
+      POSTGRES_USER: rts
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rts -d rts"]
+      interval: 5s
+      retries: 10
+
+  redis:               # OPTIONAL: SSE wake-ups + rate limiting. Stop it and the app keeps working on PostgreSQL.
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+
+  migrate:             # one-shot schema migration, so replicas never race to create tables
+    build: ./backend
+    command: ["alembic", "upgrade", "head"]
+    environment: &appenv
+      DATABASE_URL: postgresql+psycopg2://rts:${POSTGRES_PASSWORD}@db:5432/rts
+      JWT_SECRET: ${JWT_SECRET}
+      ADMIN_EMAIL: ${ADMIN_EMAIL}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      REDIS_URL: redis://redis:6379/0
+      AUTO_CREATE_TABLES: "false"
+      DB_POOL_SIZE: "5"
+      DB_MAX_OVERFLOW: "5"
+    depends_on:
+      db: {condition: service_healthy}
+
+  backend:             # stateless; scale with --scale backend=N (no container_name on purpose)
+    build: ./backend
+    environment: *appenv
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      retries: 5
+    stop_grace_period: 30s
+
+  worker:              # may also be scaled; claims use DB leases / compare-and-set
+    build: ./backend
+    command: ["python", "-m", "app.worker"]
+    environment: *appenv
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    stop_grace_period: 30s
+
+  frontend:            # built React app served by nginx
+    build: ./frontend
+
+  nginx:               # load balancer / reverse proxy
+    image: nginx:1.27
+    volumes: ["./nginx/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    ports: ["8080:80"]
+    depends_on: [backend, frontend]
+
+volumes:
+  pgdata:
