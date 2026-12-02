@@ -1,7 +1,10 @@
 # RealTimeScheduler
 
-Intelligent, fairness-aware, collaborative lab scheduling. FastAPI + PostgreSQL modular monolith, React + Tailwind UI,
-optional Redis. **Read STATUS.md for what is verified and the known limitations.**
+Intelligent, fairness-aware, collaborative lab scheduling: physical seat booking, TeamSync (consecutive slots /
+nearby seats), FlexiSlot exchanges, background GPU training and automatic fair allocation every 5 minutes.
+FastAPI + PostgreSQL modular monolith, React + Tailwind UI, optional Redis.
+**Read [STATUS.md](STATUS.md) and [docs/IMPLEMENTATION_REPORT.md](docs/IMPLEMENTATION_REPORT.md)** (audit, algorithms,
+DB changes, test results, limitations). API reference: [docs/API.md](docs/API.md) (or `/docs` when running).
 
 The original HLD is retained in `docs/Original_HLD.pdf` (and its architecture image).
 
@@ -16,13 +19,26 @@ docker compose up --build --scale backend=3
 ```
 Stop `redis` at any time: everything keeps working on PostgreSQL (live updates just fall back to a ~2 s poll).
 
+Services: db, redis, migrate, backend (scalable), worker (allocation scheduler), gpu-runner (training jobs; CPU
+execution slots when the node has no GPU), frontend, nginx. NVIDIA hosts: `docker compose --profile gpu up --build`.
+
+## Full stack without Docker (what the E2E tests run against)
+```bash
+cd frontend && npm ci && npm run build && cd ..
+DATABASE_URL=postgresql+psycopg2://user:pw@localhost/rts REDIS_URL=redis://localhost:6379/0 scripts/local_stack.sh 2 8080
+cd backend && DEMO_API_URL=http://127.0.0.1:8080/api python -m scripts.seed_demo      # labs, seat maps, slots, students
+cd .. && E2E_BASE=http://127.0.0.1:8080 python -m pytest e2e -q                         # Playwright (Chrome)
+scripts/local_stack.sh stop
+```
+
 ## Run locally without Docker (SQLite)
 ```bash
 cd backend && pip install -r requirements.txt
 cd ../frontend && npm ci && npm run build       # rebuilds the redesigned frontend into dist/
 cd ../backend
 FRONTEND_DIST=../frontend/dist uvicorn app.main:app --reload     # UI at http://localhost:8000/
-python -m app.worker                                               # second terminal: rounds, events, offers, retries
+python -m app.worker                                               # second terminal: auto allocation, events, offers, retries
+RUNNER_CPU_SLOTS=2 python -m app.gpu_runner                        # third terminal: GPU/CPU training jobs
 ```
 Local dev defaults: admin `admin@example.edu` / `admin12345` (override ADMIN_EMAIL / ADMIN_PASSWORD). Docker uses values from `.env`; change all example secrets before startup.
 Frontend dev server with hot reload: `cd frontend && npm run dev` (proxies /api to :8000).

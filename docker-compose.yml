@@ -1,5 +1,7 @@
 # Usage:  cp .env.example .env && docker compose up --build --scale backend=3
 # UI + API: http://localhost:8080      API docs: http://localhost:8080/docs
+# NVIDIA host (nvidia-container-toolkit installed):  docker compose --profile gpu up --build
+#   -> also starts gpu-runner-cuda with the real GPUs; set RUNNER_CPU_SLOTS=0 in .env so the CPU runner registers nothing.
 services:
   db:
     image: postgres:16
@@ -29,6 +31,7 @@ services:
       AUTO_CREATE_TABLES: "false"
       DB_POOL_SIZE: "5"
       DB_MAX_OVERFLOW: "5"
+      JOB_DATA_DIR: /srv/jobdata
     depends_on:
       db: {condition: service_healthy}
 
@@ -43,13 +46,42 @@ services:
       retries: 5
     stop_grace_period: 30s
 
-  worker:              # may also be scaled; claims use DB leases / compare-and-set
+  worker:              # may also be scaled; allocation runs use a DB lease, rounds/events compare-and-set
     build: ./backend
     command: ["python", "-m", "app.worker"]
     environment: *appenv
     depends_on:
       migrate: {condition: service_completed_successfully}
     stop_grace_period: 30s
+
+  gpu-runner:          # executes background training jobs. No GPU visible -> RUNNER_CPU_SLOTS labelled CPU slots
+    build: ./backend
+    command: ["python", "-m", "app.gpu_runner"]
+    environment:
+      <<: *appenv
+      RUNNER_NODE: cpu-node-1
+      RUNNER_CPU_SLOTS: ${RUNNER_CPU_SLOTS:-2}
+    volumes: [jobdata:/srv/jobdata]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    stop_grace_period: 30s           # running jobs are stopped and requeued on shutdown
+
+  gpu-runner-cuda:     # real GPUs: requires the NVIDIA container toolkit on the host
+    build: ./backend
+    command: ["python", "-m", "app.gpu_runner"]
+    environment:
+      <<: *appenv
+      RUNNER_NODE: gpu-node-1
+      RUNNER_CPU_SLOTS: "0"
+    volumes: [jobdata:/srv/jobdata]
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+    stop_grace_period: 30s
+    profiles: ["gpu"]
 
   frontend:            # built React app served by nginx
     build: ./frontend
@@ -62,3 +94,4 @@ services:
 
 volumes:
   pgdata:
+  jobdata:

@@ -33,3 +33,21 @@ def test_real_redis_ratelimit_and_pubsub(monkeypatch):
     threading.Timer(0.3, cache.publish_notification, args=(42, 7)).start()
     t = time.time(); w.wait(5); w.close()
     assert time.time() - t < 2          # woken by publish, not by the timeout
+
+
+def test_broken_subscription_does_not_mark_shared_client_down(monkeypatch):
+    """Regression: an SSE disconnect used to poison the replica-wide Redis client for 5 s."""
+    from app import cache
+
+    class BrokenPubSub:
+        def get_message(self, timeout):
+            raise ConnectionError("Connection closed by server.")
+
+        def close(self):
+            pass
+    calls = []
+    monkeypatch.setattr(cache, "_fail", lambda e: calls.append(e))
+    w = cache.Waker.__new__(cache.Waker)
+    w.ps = BrokenPubSub()
+    w.wait(0.01)
+    assert calls == [] and w.ps is None

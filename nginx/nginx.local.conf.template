@@ -1,0 +1,25 @@
+# Same routing as nginx/nginx.conf, for running the stack WITHOUT Docker (scripts/local_stack.sh fills the placeholders).
+worker_processes 1;
+pid __RUN__/nginx.pid;
+error_log __RUN__/nginx-error.log warn;
+events { worker_connections 1024; }
+http {
+  include /etc/nginx/mime.types;
+  access_log __RUN__/nginx-access.log;
+  client_body_temp_path __RUN__/body; proxy_temp_path __RUN__/proxy; fastcgi_temp_path __RUN__/fcgi;
+  uwsgi_temp_path __RUN__/uwsgi; scgi_temp_path __RUN__/scgi;
+  upstream api { __UPSTREAMS__ }
+  server {
+    listen __PORT__;
+    root __DIST__;
+    location /api/events/ { proxy_pass http://api; proxy_http_version 1.1; proxy_set_header Connection "";
+                            proxy_buffering off; proxy_cache off; proxy_read_timeout 1h; proxy_set_header Host $host; }
+    location /api/ { proxy_pass http://api; proxy_http_version 1.1; proxy_set_header Connection "";
+                     proxy_set_header Host $host; proxy_set_header X-Real-IP $remote_addr; }
+    location = /health { proxy_pass http://api; }
+    location /docs { proxy_pass http://api; }
+    location = /openapi.json { proxy_pass http://api; }
+    location /assets/ { expires 1y; add_header Cache-Control "public, immutable"; }
+    location / { try_files $uri /index.html; }
+  }
+}

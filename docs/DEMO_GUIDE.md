@@ -111,3 +111,33 @@ The local default admin credentials are `admin@example.edu` / `admin12345`. Chan
 ## 7) Demo data safety
 
 Seeded lab names begin with `Demo`. The seeder creates a future round and future single-capacity slots to encourage overlapping preferences. It does not create student accounts or bookings and does not delete any data.
+
+---
+
+## v2 demo walkthrough (≈15 minutes)
+
+Prepare: start the stack, run `python -m scripts.seed_demo` (creates 3 labs with seat maps, a week of hourly slots,
+`student1..4@demo.edu` / `password123`). Use one normal window (admin) and incognito windows (students).
+
+1. **Seat booking** – Student 1 → *Book a seat* → AI & Robotics Lab → a slot → click a green seat → *Book seat*.
+   Student 2 opens the same slot: the seat is grey and unclickable (double booking impossible; enforced by a row lock
+   plus a unique index, not just the UI).
+2. **Fair queue + automatic allocation** – Students 3 and 4 rank the same slot in *Fair queue* and submit. Admin →
+   *Auto allocation*: show ON, every 5 minutes, the lock, then *Run allocation now*. The run log shows pending /
+   allocated / rejected / duration. Students see the booking with a seat and *Why?* explains the fairness decision;
+   the loser is carried into the next round with higher priority.
+3. **TeamSync** – Student 1 creates a team, invites 2 and 3 (they accept). *Consecutive slots*: select two back-to-back
+   hours → *Book block* (everyone gets a seat in both hours, same seat). Select slots with a gap → refused.
+   *Nearby seats*: pick a slot → the orange suggestion is a connected group found by BFS → *Book suggested seats*.
+4. **FlexiSlot** – Student 1 *Bookings* → *List for exchange*. Student 2 → *Exchange* → choose own booking → *Request*.
+   Student 1 → *Awaiting consent* → *Consent*: slots and seats swap atomically; *History* shows it. For a circular
+   exchange, three students list bookings each wanting the next one's slot → *Circular exchanges* → *Propose*.
+5. **GPU training** – Student 1 → *GPU training* → submit (e.g. 1500 epochs). Watch status → running, progress bar,
+   log; meanwhile Student 2 keeps booking seats normally. Admin → *GPU cluster* shows the device busy.
+6. **Admin control** – *Labs & slots* (seat editor: click a seat to disable it; equipment; bulk slots), *Queues &
+   bookings* (fairness queue in exact order, exceptional request approval, attendance), *Policy* (weights, limits,
+   cancellation deadline), *Analytics* (utilisation, success, Jain's index, waiting time), *Alerts*.
+
+Talking points: PostgreSQL is the source of truth; every multi-row operation is one transaction; concurrent safety is
+row locks + partial unique indexes + compare-and-set, verified by multi-threaded tests on PostgreSQL; the scheduler
+runs in a background worker with a database lease so several replicas never allocate twice.

@@ -87,16 +87,24 @@ class Waker:
                 self.ps = None
 
     def wait(self, timeout: float):
-        if self.ps:
+        ps = self.ps
+        if ps:
             try:
-                self.ps.get_message(timeout=timeout)
+                ps.get_message(timeout=timeout)
                 return
             except Exception as e:
-                _fail(e)
+                # Only THIS subscription is broken (typically: the SSE client disconnected and close() ran while a
+                # thread was still waiting). Do not mark the shared client down - that would disable rate limiting
+                # and wake-ups for every other user of this replica. Fall back to polling for this stream.
+                if not self.closed:
+                    log.debug("pubsub wait failed, falling back to polling: %s", e)
                 self.ps = None
         time.sleep(timeout)
 
+    closed = False
+
     def close(self):
+        self.closed = True
         try:
             if self.ps:
                 self.ps.close()
