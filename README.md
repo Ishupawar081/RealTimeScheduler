@@ -10,6 +10,61 @@ The original HLD is retained in `docs/Original_HLD.pdf` (and its architecture im
 
 For an easy classroom walkthrough, see [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md). It includes setup, demo-data seeding, student/admin demo sequences and a system-design talk track.
 
+## Demo Login Credentials
+
+The following credentials are intended for local development and classroom demonstrations.
+
+### 1. Admin Account
+
+| Field | Credential |
+|---|---|
+| Email | `admin@example.edu` |
+| Password | `admin12345` |
+| Role | Administrator |
+
+The administrator can:
+- Create and manage laboratories.
+- Configure equipment, resources, and seat layouts.
+- Create and manage booking slots and allocation rounds.
+- Trigger allocation manually.
+- Monitor student requests and booking status.
+- View scheduling and fairness analytics.
+
+### 2. Student Demo Accounts
+
+The following accounts are available in the seeded demo environment.
+
+| Student | Email | Password |
+|---|---|---|
+| Student 1 | `student1@demo.edu` | `password123` |
+| Student 2 | `student2@demo.edu` | `password123` |
+| Student 3 | `student3@demo.edu` | `password123` |
+| Student 4 | `student4@demo.edu` | `password123` |
+| Student 5 | `student5@demo.edu` | `password123` |
+| Student 6 | `student6@demo.edu` | `password123` |
+
+### 3. Creating Demo Accounts and Data
+
+After starting the backend, run:
+
+```bash
+cd backend
+DEMO_API_URL=http://127.0.0.1:8080/api \
+ADMIN_EMAIL=admin@example.edu \
+ADMIN_PASSWORD=admin12345 \
+python -m scripts.seed_demo
+```
+
+This initializes the demonstration environment with laboratories, seat maps, slots, and student accounts.
+
+### 4. Important Security Notice
+
+- These are demonstration credentials only.
+- Change the default administrator password before deployment.
+- Never commit production passwords, API keys, database credentials, or secret environment files to GitHub.
+- Production deployments should use strong, unique credentials configured through environment variables.
+
+
 ## Quick start with Docker (3 backend replicas behind Nginx)
 ```bash
 cp .env.example .env            # set strong secrets
